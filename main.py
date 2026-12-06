@@ -12,6 +12,32 @@ rejected loudly before a single byte is written. After writing, a short
 verification summary (dimensions, colour type, bit depth, size, sha256,
 and the full PNG chunk list with every chunk's CRC checked) is printed
 to stdout.
+
+Design notes
+------------
+The program is a strict validator plus a byte-identical copier, not an
+image generator: the front page itself is the bundled entry.png, made
+elsewhere, and main.py's job is to prove that file is a clean, legal
+PNG of the required size before it is allowed to become the entry.
+Validation runs in three layers so a bad file is caught as early as
+possible. First, read_source() loads the bundled PNG and validate_png()
+checks the 8-byte signature, the IHDR dimensions (exactly 1024x1024),
+and that the colour type / bit depth pair is one the PNG spec allows.
+Second, validate_png() walks the whole chunk stream, checking every
+chunk's CRC32 against the value stored in the file and capping the walk
+at MAX_CHUNKS so a pathological file cannot loop forever; the walk ends
+only on a proper IEND chunk sitting at the very end of the file, so any
+trailing garbage is rejected too. Third, after the copy is written,
+verify_copy() reads it back and checks it twice over: the bytes must
+match the source exactly, and the copy is then walked chunk by chunk
+again, so a write that silently corrupted a byte fails here even if the
+byte comparison somehow passed. Only when all three layers pass does
+print_summary() report the dimensions, colour, size, sha256 and the
+full chunk list. Every failure goes through fail(), which prints to
+stderr and exits non-zero, so a broken entry can never be reported as
+a success. Chunk framing uses the CHUNK_OVERHEAD constant (4 bytes of
+length + 4 of type + 4 of CRC) instead of a bare 12, so the arithmetic
+in the chunk walk says what it means.
 """
 
 import hashlib
@@ -27,6 +53,8 @@ MAX_BYTES = 1048576
 REQUIRED_WIDTH = 1024
 REQUIRED_HEIGHT = 1024
 MAX_CHUNKS = 4096
+# Bytes of framing around a chunk's payload: 4 length + 4 type + 4 CRC.
+CHUNK_OVERHEAD = 12
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 IEND_CRC = 0xAE426082
@@ -83,7 +111,7 @@ def verify_iend(data, pos, length, stored_crc):
             f"entry.png IEND chunk has a bad CRC "
             f"(stored {stored_crc:#010x}, expected {IEND_CRC:#010x})"
         )
-    if pos + 12 != len(data):
+    if pos + CHUNK_OVERHEAD != len(data):
         fail("entry.png has trailing data after IEND")
 
 
@@ -125,12 +153,14 @@ def validate_png(data):
     chunk_list = []
     seen_iend = False
     while pos < len(data):
-        if len(data) - pos < 12:
+        if len(data) - pos < CHUNK_OVERHEAD:
             fail("entry.png has a truncated chunk header")
         length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
-        if pos + 12 + length > len(data):
+        if pos + CHUNK_OVERHEAD + length > len(data):
             fail(f"entry.png chunk {ctype!r} overruns the file")
-        stored_crc, = struct.unpack(">I", data[pos + 8 + length:pos + 12 + length])
+        stored_crc, = struct.unpack(
+            ">I", data[pos + 8 + length:pos + CHUNK_OVERHEAD + length]
+        )
         actual_crc = zlib.crc32(data[pos + 4:pos + 8 + length]) & 0xFFFFFFFF
         if stored_crc != actual_crc:
             fail(
@@ -145,7 +175,7 @@ def validate_png(data):
             verify_iend(data, pos, length, stored_crc)
             seen_iend = True
             break
-        pos += 12 + length
+        pos += CHUNK_OVERHEAD + length
     if not seen_iend:
         fail("entry.png does not end with a proper IEND chunk")
     return width, height, color_type, bit_depth, chunk_list
